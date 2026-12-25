@@ -12,7 +12,6 @@ using Row = vector<string>;
 using Rows = vector<Row>;
 sqlite3* db = nullptr;
 
-// Подготовленный запрос. При выходе из функции SQLite освобождает его автоматически.
 using Statement = unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)>;
 
 void check(int code) {
@@ -29,7 +28,6 @@ Statement prepare(const string& query, const Row& values = {}) {
     return statement;
 }
 
-// Получаем очередную строку SELECT либо завершаем выполнение запроса.
 bool nextRow(sqlite3_stmt* statement) {
     int code = sqlite3_step(statement);
     if (code == SQLITE_ROW) return true;
@@ -51,7 +49,27 @@ Rows sql(const string& query, const Row& values = {}) {
     return result;
 }
 
-// Просмотр. По ключу name находим в справочнике понятное название user_name.
+//печатает составляющие материала, а для каждой из них вызывает саму себя
+void pokazatDerevo(const string& imya, const string& otstup, set<string>& put) {
+    if (put.count(imya)) throw runtime_error("Цикл в составе: " + imya);
+    put.insert(imya);
+
+    Rows deti = sql("SELECT child_materials_name FROM materialChildren "
+                    "WHERE parent_materials_name = ? ORDER BY childRoles_id", {imya});
+    // если составляющих нет, цикл не выполнится и рекурсия остановится
+    for (size_t i = 0; i < deti.size(); ++i) {
+        string vetka = "├── ";
+        string prodolzhenie = "│   ";
+        if (i + 1 == deti.size()) {  // последняя ветка
+            vetka = "└── ";
+            prodolzhenie = "    ";
+        }
+        cout << otstup << vetka << deti[i][0] << '\n';
+        pokazatDerevo(deti[i][0], otstup + prodolzhenie, put);  // рекурсивный вызов
+    }
+    put.erase(imya);
+}
+
 void showMaterial(const string& name) {
     auto material = sql(R"(
         SELECT m.id, COALESCE(s.user_name, m.symmetries_name), m.description
@@ -72,7 +90,6 @@ void showMaterial(const string& name) {
          << "Симметрия: " << (info[1].empty() ? "не указана" : info[1]) << '\n'
          << "Описание: " << (info[2].empty() ? "не указано" : info[2]) << '\n';
 
-    // Берём только прямых детей. LEFT JOIN сохраняет ребёнка без модели.
     auto children = sql(R"(
         SELECT c.child_materials_name, c.childRoles_id, COALESCE(m.user_name, c.models_name)
         FROM materialChildren c
@@ -85,7 +102,10 @@ void showMaterial(const string& name) {
         cout << "  • " << child[0] << "  |  роль " << child[1] << "  |  модель: "
              << (child[2].empty() ? "не указана" : child[2]) << '\n';
 
-    // Это модели самого материала. У каждой составляющей выше своя модель.
+    cout << "\nДерево состава\n" << info[0] << '\n';
+    set<string> put;
+    pokazatDerevo(info[0], "", put);
+
     auto models = sql(R"(
         SELECT COALESCE(m.user_name, p.models_name) FROM propertiesSet p
         JOIN models m ON m.name = p.models_name
@@ -94,7 +114,6 @@ void showMaterial(const string& name) {
     cout << "\nМодели (" << models.size() << ")\n";
     for (const Row& model : models) cout << "  • " << model[0] << '\n';
 
-    // В одной таблице хранятся числа, в другой — название и единица измерения.
     auto properties = sql(R"(
         SELECT p.user_name, trim(p.unit), v.minValue, v.maxValue, v.steps
         FROM propertyValueScalar v
@@ -110,16 +129,14 @@ void showMaterial(const string& name) {
     }
 }
 
-// Собираем имена снизу вверх. Общая матрица попадёт в список только один раз.
-Row wanted;
+Row wanted;       // все материалы дерева: сначала составляющие, потом родители
+Row dobavlennye;  // только те, которых не было в базе-приёмнике
 set<string> visited, active;
 void collect(const string& name) {
     if (visited.count(name)) return;
     if (active.count(name)) throw runtime_error("Цикл в составе: " + name);
     if (sql("SELECT id FROM src.materials WHERE id=?", {name}).empty())
         throw runtime_error("В источнике нет материала «" + name + "»");
-    if (!sql("SELECT id FROM main.materials WHERE id=?", {name}).empty()) return;
-
     active.insert(name);
     auto children = sql("SELECT child_materials_name FROM src.materialChildren "
                         "WHERE parent_materials_name=? ORDER BY childRoles_id", {name});
@@ -127,9 +144,11 @@ void collect(const string& name) {
     active.erase(name);
     visited.insert(name);
     wanted.push_back(name);
+    // материал мог уже быть в приёмнике, но его составляющие всё равно проверены выше
+    if (sql("SELECT id FROM main.materials WHERE id=?", {name}).empty())
+        dobavlennye.push_back(name);
 }
 
-// Отдельная заготовка INSERT для каждой таблицы.
 struct Batch {
     string table, key, tuples;
     vector<shared_ptr<sqlite3_value>> data;
@@ -140,7 +159,6 @@ struct Batch {
     void read(const string& selection) {
         auto query = prepare(selection + " SELECT s.* FROM src." + table +
             " AS s JOIN chosen c ON s." + key + "=c.id ORDER BY c.seq, s.rowid", wanted);
-        // Получается строка вида (?,?,?),(?,?,?),... Значения храним отдельно.
         while (nextRow(query.get())) {
             if (count > 0) tuples += ",";
             tuples += "(";
@@ -174,7 +192,6 @@ void copyMaterial(const string& source, const string& name) {
     collect(name);
     if (wanted.empty()) return;
 
-    // Номер в списке нужен для порядка: сначала компоненты, потом сам композит.
     string selection = "WITH chosen(seq,id) AS (VALUES ";
     for (size_t i = 0; i < wanted.size(); ++i) {
         if (i > 0) selection += ",";
@@ -182,7 +199,6 @@ void copyMaterial(const string& source, const string& name) {
     }
     selection += ")";
 
-    // Общие справочники уже есть в обеих базах. Зависимые строки вставляем последними.
     vector<Batch> tables = {
         {"materials", "id"}, {"materialChildren", "parent_materials_name"},
         {"propertiesSet"}, {"propertyValueScalar"}, {"propertiesDirections"},
@@ -211,7 +227,6 @@ void help() {
 )";
 }
 
-// Путь к существующему файлу. При опечатке не создаём пустую базу.
 string databasePath(const string& file) {
     auto path = fs::absolute(file).lexically_normal();
     if (!fs::is_regular_file(path))
@@ -238,7 +253,6 @@ int main(int argc, char* argv[]) {
     }
 
     try {
-        // У copy два пути, у остальных команд один. Открываем базу назначения.
         bool copy = command == "copy";
         bool view = command == "show";
         string file = databasePath(copy ? argv[3] : argv[2]);
@@ -278,8 +292,8 @@ int main(int argc, char* argv[]) {
             throw runtime_error("Обнаружена нарушенная ссылка между таблицами");
         sql("COMMIT");  // фиксируем изменения только при успешном завершении всей операции
         if (copy) {
-            cout << "Добавлено материалов: " << wanted.size() << '\n';
-            for (const string& id : wanted) cout << "  • " << id << '\n';
+            cout << "Добавлено материалов: " << dobavlennye.size() << '\n';
+            for (const string& id : dobavlennye) cout << "  • " << id << '\n';
         } else if (!view) {
             cout << "Готово: " << command << " — " << name << '\n';
         }
